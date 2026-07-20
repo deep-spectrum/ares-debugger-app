@@ -50,6 +50,21 @@ dev_dependencies:
   # package. See that file for information about deactivating specific lint
   # rules and activating additional ones.
   flutter_lints: ^6.0.0
+  flutter_launcher_icons: ^0.14.4
+
+# Launcher icon generation. Regenerate with:
+#   dart run flutter_launcher_icons
+flutter_launcher_icons:
+  image_path: "wiselogo_1024.png"
+  # Android: legacy icon + adaptive icon (API 26+). The logo has a transparent
+  # background, so it's used as the adaptive foreground on a white background.
+  android: true
+  adaptive_icon_background: "#ffffff"
+  adaptive_icon_foreground: "wiselogo_1024.png"
+  # iOS icons cannot contain alpha; composite the transparent logo onto white.
+  ios: true
+  remove_alpha_ios: true
+  background_color_ios: "#ffffff"
 
 # For information on the generic Dart part of this file, see the
 # following page: https://dart.dev/tools/pub/pubspec

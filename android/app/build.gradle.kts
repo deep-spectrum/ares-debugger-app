@@ -34,12 +34,19 @@ android {
     }
 
     // Name the APK after the app rather than the Gradle module ("app"),
-    // e.g. ares_debugger_debug.apk / ares_debugger_release.apk.
+    // e.g. ares_debugger_release.apk / ares_debugger_release_arm64-v8a.apk.
+    // The ABI suffix is required with --split-per-abi: the per-ABI APKs are
+    // packaged in parallel and would otherwise collide on a single filename.
     applicationVariants.all {
         val variantName = name
         outputs.all {
-            (this as com.android.build.gradle.internal.api.BaseVariantOutputImpl)
-                .outputFileName = "ares_debugger_$variantName.apk"
+            val output = this as com.android.build.gradle.internal.api.BaseVariantOutputImpl
+            val abi = output.filters.find { it.filterType == "ABI" }?.identifier
+            output.outputFileName = if (abi != null) {
+                "ares_debugger_${variantName}_$abi.apk"
+            } else {
+                "ares_debugger_$variantName.apk"
+            }
         }
     }
 }
