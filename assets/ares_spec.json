@@ -1,0 +1,66 @@
+{
+  "notes": "Ares GATT service, from the 'Ares Service' tab of the Ares Service Attribute Table. The app's Configure tab is built from 'config'; add, remove, reorder or retype fields here and rebuild the APK. Schema: README.md, 'Spec file'.",
+  "byteOrder": "little",
+  "service": "f2765f1d-d570-48cf-a6b7-985ff6af492c",
+  "configRead": {
+    "uuid": "f2765f23-d570-48cf-a6b7-985ff6af492c",
+    "type": "uint16",
+    "notes": "Write a field's readId here; the device indicates that field's value on the field's own characteristic."
+  },
+  "config": [
+    {
+      "key": "bandwidth",
+      "label": "Bandwidth",
+      "readId": 0,
+      "uuid": "f2765f1e-d570-48cf-a6b7-985ff6af492c",
+      "type": "float64",
+      "unit": "Hz",
+      "siPrefixes": true
+    },
+    {
+      "key": "centerFrequency",
+      "label": "Center frequency",
+      "readId": 1,
+      "uuid": "f2765f1f-d570-48cf-a6b7-985ff6af492c",
+      "type": "float64",
+      "unit": "Hz",
+      "siPrefixes": true
+    },
+    {
+      "key": "referenceLevel",
+      "label": "Reference level",
+      "readId": 2,
+      "uuid": "f2765f20-d570-48cf-a6b7-985ff6af492c",
+      "type": "float64",
+      "unit": "dBm"
+    },
+    {
+      "key": "duration",
+      "label": "Duration",
+      "readId": 3,
+      "uuid": "f2765f21-d570-48cf-a6b7-985ff6af492c",
+      "type": "uint32",
+      "unit": "s",
+      "notes": "The Session tab uses the field keyed 'duration' (seconds) to estimate when a live session ends."
+    },
+    {
+      "key": "description",
+      "label": "Description",
+      "readId": 4,
+      "uuid": "f2765f22-d570-48cf-a6b7-985ff6af492c",
+      "type": "string",
+      "maxBytes": 1024,
+      "nulTerminated": true,
+      "notes": "Include the NUL on write. Read back as a NUL-terminated string over one or more indications."
+    }
+  ],
+  "start": {
+    "uuid": "f2765f25-d570-48cf-a6b7-985ff6af492c",
+    "type": "uint32",
+    "notes": "Seconds in the future to start the measurement session."
+  },
+  "neighborUpdate": {
+    "uuid": "f2765f26-d570-48cf-a6b7-985ff6af492c",
+    "notes": "Fixed format, decoded in code: [uint8 n][{uint16 id, uint8 ready} x n]."
+  }
+}

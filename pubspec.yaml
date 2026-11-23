@@ -36,9 +36,7 @@ dependencies:
   cupertino_icons: ^1.0.8
   device_info_plus: ^13.2.0
   flutter_blue_plus: ^2.3.10
-  path_provider: ^2.1.4
   permission_handler: ^11.3.1
-  share_plus: ^13.2.1
 
 dev_dependencies:
   flutter_test:
@@ -76,6 +74,10 @@ flutter:
   # included with your application, so that you can use the icons in
   # the material Icons class.
   uses-material-design: true
+
+  # GATT layout + configuration fields; the Configure tab is built from it.
+  assets:
+    - assets/ares_spec.json
 
   # To add assets to your application, add an assets section, like this:
   # assets:
