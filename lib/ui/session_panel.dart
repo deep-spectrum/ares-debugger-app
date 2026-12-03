@@ -37,9 +37,14 @@ class _SessionPanelState extends State<SessionPanel>
   }
 
   Future<void> _start() async {
+    final type = client.spec.start?.type;
+    if (type == null) return; // the button is disabled without Start
     final n = int.tryParse(_delayCtrl.text.trim());
-    if (n == null || n < 0 || n > 0xFFFFFFFF) {
-      _snack('Start delay must be a whole number of seconds');
+    if (n == null || n < 0 || !type.fitsInt(n)) {
+      _snack(
+        'Start delay must be 0 or more whole seconds that fit in '
+        "Start's ${type.name}",
+      );
       return;
     }
     try {

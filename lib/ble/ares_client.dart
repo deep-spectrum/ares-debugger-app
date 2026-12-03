@@ -22,6 +22,9 @@ import 'ares_spec.dart';
 ///
 /// All BLE operations go through one FIFO queue ([busy] is true while any is
 /// in flight), so a Config Read never has more than one answer outstanding.
+///
+/// After [dispose], queued operations fail without touching the device and
+/// nothing is notified or subscribed.
 class AresClient extends ChangeNotifier {
   AresClient(this.device, this.spec);
 
@@ -91,6 +94,11 @@ class AresClient extends ChangeNotifier {
   final Map<AresFieldSpec, AresConfigValue> lastWritten = {};
   final Map<AresFieldSpec, DateTime> lastWrittenAt = {};
 
+  /// Writes waiting out their field's read-back delay (see
+  /// [writeAndConfirm]). Any newer write to the field removes its entry,
+  /// superseding that confirmation.
+  final Map<AresFieldSpec, AresPendingConfirm> pendingConfirm = {};
+
   // --- Session control plane ------------------------------------------------
 
   /// The measurement session this app knows about. [startSession] moves it
@@ -110,9 +118,17 @@ class AresClient extends ChangeNotifier {
   int _inFlight = 0;
   Future<void> _queue = Future.value();
   _PendingRead? _pendingRead;
+  bool _disposed = false;
 
   /// True while any BLE operation is queued or in flight.
   bool get busy => _inFlight > 0;
+
+  /// Work started before [dispose] (a connect, a queued op, a read-back
+  /// delay) can finish afterwards; it must not notify a disposed notifier.
+  @override
+  void notifyListeners() {
+    if (!_disposed) super.notifyListeners();
+  }
 
   BluetoothCharacteristic? _char(String? uuid) =>
       uuid == null ? null : _chars[Guid(uuid)];
@@ -133,6 +149,7 @@ class AresClient extends ChangeNotifier {
       // License.nonprofit: ARENA / WiSE Lab research use. Switch to
       // License.commercial if this app is ever distributed commercially.
       await device.connect(license: License.nonprofit, mtu: 512);
+      if (_disposed) return _dropLateConnection();
       _subs.add(
         device.mtu.listen((m) {
           mtu = m;
@@ -143,6 +160,7 @@ class AresClient extends ChangeNotifier {
       status = 'Discovering services…';
       notifyListeners();
       final services = await device.discoverServices();
+      if (_disposed) return _dropLateConnection();
 
       final serviceUuid = Guid(spec.serviceUuid);
       final ares = services.where((s) => s.uuid == serviceUuid);
@@ -154,6 +172,7 @@ class AresClient extends ChangeNotifier {
       }
 
       await _setUpCharacteristics(ares.first);
+      if (_disposed) return _dropLateConnection();
       status = 'Connected';
       discovered = true;
       notifyListeners();
@@ -165,6 +184,10 @@ class AresClient extends ChangeNotifier {
       notifyListeners();
     }
   }
+
+  /// The screen closed (and disconnected) while a connect step was still
+  /// running, and it finished anyway: drop the link nobody is using.
+  Future<void> _dropLateConnection() => disconnect();
 
   Future<void> _setUpCharacteristics(BluetoothService service) async {
     _chars.clear();
@@ -245,8 +268,28 @@ class AresClient extends ChangeNotifier {
     }
   }
 
+  /// Accepts either kind of write; [_write] uses whichever it declares.
   static bool _writable(BluetoothCharacteristic c) =>
       c.properties.write || c.properties.writeWithoutResponse;
+
+  /// Writes [bytes] with response if [c] declares it, otherwise without
+  /// response (the only kind it allows). With response, a payload over
+  /// MTU−3 goes as a long (prepared) write; without, it has to fit.
+  Future<void> _write(BluetoothCharacteristic c, List<int> bytes) async {
+    final max = device.mtuNow - 3;
+    if (c.properties.write) {
+      await c.write(bytes, allowLongWrite: bytes.length > max);
+      return;
+    }
+    if (bytes.length > max) {
+      throw StateError(
+        '${bytes.length} B is too long for this characteristic, which only '
+        'takes writes without response (at most $max B at MTU '
+        '${device.mtuNow})',
+      );
+    }
+    await c.write(bytes, withoutResponse: true);
+  }
 
   static bool _subscribable(BluetoothCharacteristic c) =>
       c.properties.indicate || c.properties.notify;
@@ -266,6 +309,7 @@ class AresClient extends ChangeNotifier {
     BluetoothCharacteristic c,
     void Function(Uint8List data) handler,
   ) async {
+    if (_disposed) throw StateError('client disposed');
     _subs.add(c.onValueReceived.listen((v) => handler(Uint8List.fromList(v))));
     // flutter_blue_plus writes CCCD 0x01 or 0x02 depending on which of
     // notify/indicate the characteristic declares.
@@ -274,8 +318,8 @@ class AresClient extends ChangeNotifier {
 
   // --- Configuration operations ----------------------------------------------
 
-  /// Writes [value] to its characteristic. Uses a long (prepared) write when
-  /// the payload exceeds MTU−3, which only a long string can.
+  /// Writes [value] to its characteristic (see [_write] for long values).
+  /// Supersedes any read-back still pending for the field.
   Future<void> writeConfig(AresConfigValue value) {
     final f = value.field;
     return _enqueue('Write ${f.label}', () async {
@@ -284,12 +328,63 @@ class AresClient extends ChangeNotifier {
       }
       final bytes = value.encode();
       log.tx(f.label, bytes, note: value.toDisplayString());
-      await _char(
-        f.uuid,
-      )!.write(bytes, allowLongWrite: bytes.length > device.mtuNow - 3);
+      await _write(_char(f.uuid)!, bytes);
       lastWritten[f] = value;
       lastWrittenAt[f] = DateTime.now();
+      pendingConfirm.remove(f);
     });
+  }
+
+  /// Writes [value], then, if [readBack] and the field can be read back,
+  /// waits the field's [AresFieldSpec.readBackDelay] and reads it to confirm.
+  ///
+  /// The wait is because the device applies a setting asynchronously, down
+  /// through the driver, so an immediate read would see the old value. While
+  /// waiting, the write is in [pendingConfirm].
+  ///
+  /// Calls for different fields can run at once: the writes queue in order
+  /// and each field waits out its own delay. Throws if the write fails; a
+  /// failed read-back is [AresWriteStatus.readFailed]. [onWritten] runs once
+  /// the write has succeeded, before any delay.
+  Future<AresWriteResult> writeAndConfirm(
+    AresConfigValue value, {
+    bool readBack = true,
+    void Function()? onWritten,
+  }) async {
+    final f = value.field;
+    await writeConfig(value);
+    onWritten?.call();
+    if (!readBack || !canRead(f)) {
+      return AresWriteResult(value, AresWriteStatus.written);
+    }
+    final pending = AresPendingConfirm(
+      value,
+      DateTime.now().add(f.readBackDelay),
+    );
+    pendingConfirm[f] = pending;
+    notifyListeners();
+    bool current() => identical(pendingConfirm[f], pending);
+    try {
+      await Future<void>.delayed(f.readBackDelay);
+      if (!current()) return AresWriteResult(value, AresWriteStatus.superseded);
+      final back = await readConfig(f);
+      // A newer write queued ahead of this read would make it read that.
+      if (!current()) return AresWriteResult(value, AresWriteStatus.superseded);
+      return AresWriteResult(
+        value,
+        back == value ? AresWriteStatus.verified : AresWriteStatus.differs,
+        readBack: back,
+      );
+    } catch (e) {
+      // Once replaced, this write's outcome no longer matters.
+      if (!current()) return AresWriteResult(value, AresWriteStatus.superseded);
+      return AresWriteResult(value, AresWriteStatus.readFailed, error: e);
+    } finally {
+      if (current()) {
+        pendingConfirm.remove(f);
+        notifyListeners();
+      }
+    }
   }
 
   /// Asks the device for the current value of [field]: writes its readId to
@@ -311,7 +406,7 @@ class AresClient extends ChangeNotifier {
       try {
         final req = encodeConfigReadRequest(configRead, field);
         log.tx('Config Read', req, note: 'request ${field.label}');
-        await _char(configRead.uuid)!.write(req);
+        await _write(_char(configRead.uuid)!, req);
         return await pending.completer.future.timeout(
           configRead.timeout,
           onTimeout: () => throw TimeoutException(
@@ -326,14 +421,15 @@ class AresClient extends ChangeNotifier {
   }
 
   /// Reads every readable field in turn. Individual failures don't stop the
-  /// sweep; they're returned (and recorded in [lastError]).
-  Future<List<String>> readAllConfig() async {
-    final failures = <String>[];
+  /// sweep; they're returned by field (and recorded in [lastError]).
+  Future<Map<AresFieldSpec, Object>> readAllConfig() async {
+    final failures = <AresFieldSpec, Object>{};
     for (final f in spec.config.where(canRead)) {
+      if (_disposed) break;
       try {
         await readConfig(f);
       } catch (e) {
-        failures.add('${f.label}: $e');
+        failures[f] = e;
       }
     }
     return failures;
@@ -350,7 +446,7 @@ class AresClient extends ChangeNotifier {
       }
       final bytes = encodeStart(spec.start!, secondsFromNow);
       log.tx('Start', bytes, note: 'session in $secondsFromNow s');
-      await _char(spec.start!.uuid)!.write(bytes);
+      await _write(_char(spec.start!.uuid)!, bytes);
       session.request(secondsFromNow, DateTime.now());
     });
   }
@@ -372,6 +468,8 @@ class AresClient extends ChangeNotifier {
     _queue = done.future;
     try {
       await previous;
+      // Ops queued before dispose mustn't reach the device afterwards.
+      if (_disposed) throw StateError('client disposed');
       final result = await op();
       lastError = null;
       return result;
@@ -477,13 +575,54 @@ class AresClient extends ChangeNotifier {
 
   @override
   void dispose() {
+    _disposed = true;
     for (final s in _subs) {
       s.cancel();
     }
     _failPendingRead(StateError('client disposed'));
+    pendingConfirm.clear();
     log.dispose();
     super.dispose();
   }
+}
+
+/// What became of an [AresClient.writeAndConfirm].
+enum AresWriteStatus {
+  /// Written and not read back: read-back was off, or the field can't be
+  /// read.
+  written,
+
+  /// Read back after the field's delay and equal to what was written.
+  verified,
+
+  /// Read back after the delay, but different ([AresWriteResult.readBack]).
+  /// The device may have clamped it to its bounds.
+  differs,
+
+  /// A newer write to the field replaced this one before it was confirmed.
+  superseded,
+
+  /// Written, but the read-back failed ([AresWriteResult.error]).
+  readFailed,
+}
+
+class AresWriteResult {
+  const AresWriteResult(this.value, this.status, {this.readBack, this.error});
+
+  final AresConfigValue value;
+  final AresWriteStatus status;
+  final AresConfigValue? readBack;
+  final Object? error;
+}
+
+/// A write waiting out its field's read-back delay.
+class AresPendingConfirm {
+  AresPendingConfirm(this.value, this.due);
+
+  final AresConfigValue value;
+
+  /// When the confirming read is due.
+  final DateTime due;
 }
 
 class _PendingRead {

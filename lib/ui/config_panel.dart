@@ -25,13 +25,16 @@ class _ConfigPanelState extends State<ConfigPanel>
   /// write); if the field differs, the user has edited it.
   final Map<AresFieldSpec, String> _synced = {};
 
+  /// When the device value last copied into each field was reported, so
+  /// each value is copied once. Otherwise a field that was just written
+  /// (and so isn't "edited") would be reset to the old device value on the
+  /// client's next update.
+  final Map<AresFieldSpec, DateTime> _appliedAt = {};
+
   /// Follow each write with a Config Read. Off, a write goes out alone, so
   /// whatever the device indicates afterwards (e.g. a clamped value) shows
   /// in the log as unasked.
   bool _readBack = true;
-
-  /// Fields written and waiting to be read back, with when that read is due.
-  final Map<AresFieldSpec, DateTime> _confirmAt = {};
 
   AresClient get client => widget.client;
   List<AresFieldSpec> get fields => client.spec.config;
@@ -64,19 +67,33 @@ class _ConfigPanelState extends State<ConfigPanel>
     if (mounted) setState(() {});
   }
 
-  /// Fills untouched fields with values the device reported (e.g. from the
-  /// automatic read-all on connect). Fields the user has edited are left
-  /// alone so a late indication can't clobber their input.
+  /// Fills untouched fields with new values the device reported (e.g. from
+  /// the automatic read-all on connect, or a write's read-back). Fields the
+  /// user has edited are left alone so a late indication can't clobber
+  /// their input, and so are fields whose write is waiting out its delay:
+  /// until it's applied the device may still report the old value. (The
+  /// client notifies again when the wait ends, so the confirmed value then
+  /// lands.)
   void _syncFromDevice() {
     for (final f in fields) {
-      final v = client.deviceConfig[f];
-      if (v == null) continue;
+      final at = client.deviceConfigAt[f];
+      if (at == null || at == _appliedAt[f]) continue;
+      if (client.pendingConfirm.containsKey(f)) continue;
       final ctrl = _ctrls[f]!;
       final userEdited = _synced.containsKey(f)
           ? ctrl.text != _synced[f]
           : ctrl.text.isNotEmpty;
-      if (!userEdited) _setField(f, v.toEditString());
+      if (!userEdited) _applyDevice(f);
     }
+  }
+
+  /// Puts the device's latest value for [f] in its field.
+  void _applyDevice(AresFieldSpec f) {
+    final v = client.deviceConfig[f];
+    final at = client.deviceConfigAt[f];
+    if (v == null || at == null) return;
+    _setField(f, v.toEditString());
+    _appliedAt[f] = at;
   }
 
   void _setField(AresFieldSpec f, String text) {
@@ -93,8 +110,8 @@ class _ConfigPanelState extends State<ConfigPanel>
 
   Future<void> _readOne(AresFieldSpec f) async {
     try {
-      final v = await client.readConfig(f);
-      _setField(f, v.toEditString());
+      await client.readConfig(f);
+      if (mounted) _applyDevice(f);
     } catch (e) {
       _snack('Read ${f.label} failed: $e');
     }
@@ -102,12 +119,22 @@ class _ConfigPanelState extends State<ConfigPanel>
 
   Future<void> _readAll() async {
     final failures = await client.readAllConfig();
-    // An explicit read replaces whatever was typed.
-    for (final f in fields) {
-      final v = client.deviceConfig[f];
-      if (v != null) _setField(f, v.toEditString());
+    if (!mounted) return;
+    // An explicit read replaces whatever was typed, but only where the read
+    // worked (a failed one would put back a stale value) and not on a field
+    // whose write is still waiting to be applied (its read-back will).
+    for (final f in fields.where(client.canRead)) {
+      if (failures.containsKey(f) || client.pendingConfirm.containsKey(f)) {
+        continue;
+      }
+      _applyDevice(f);
     }
-    if (failures.isNotEmpty) _snack(failures.join('\n'));
+    if (failures.isNotEmpty) {
+      _snack(
+        [for (final e in failures.entries) '${e.key.label}: ${e.value}']
+            .join('\n'),
+      );
+    }
   }
 
   AresConfigValue? _parseField(AresFieldSpec f) {
@@ -122,7 +149,7 @@ class _ConfigPanelState extends State<ConfigPanel>
   Future<void> _writeOne(AresFieldSpec f) async {
     final v = _parseField(f);
     if (v == null) return;
-    await _writeAndVerify([v]);
+    await _writeValues([v]);
   }
 
   Future<void> _writeAll() async {
@@ -133,63 +160,64 @@ class _ConfigPanelState extends State<ConfigPanel>
       if (v == null) return; // don't half-apply a set with a typo in it
       values.add(v);
     }
-    await _writeAndVerify(values);
+    await _writeValues(values);
   }
 
-  /// Writes each value, then (if [_readBack] is on and the field can be read
-  /// back) waits the field's [AresFieldSpec.readBackDelay] and reads it.
-  ///
-  /// The wait is because the device applies a setting asynchronously, down
-  /// through the driver, so reading straight away would see the old value.
-  /// A different value is reported as a warning, not an error: the device
-  /// may have clamped it to its bounds.
-  Future<void> _writeAndVerify(List<AresConfigValue> values) async {
+  /// Writes [values] and, if [_readBack] is on, confirms each once its
+  /// field's read-back delay is up ([AresClient.writeAndConfirm]). A value
+  /// that reads back different is a warning, not an error: the device may
+  /// have clamped it to its bounds.
+  Future<void> _writeValues(List<AresConfigValue> values) async {
     final readBack = _readBack;
     final problems = <String>[];
-    final toConfirm = <(AresConfigValue, DateTime)>[];
-    for (final v in values) {
+    var verified = 0;
+
+    /// Once the write has gone through, show the canonical form of what was
+    /// sent (e.g. `2.412G` → Hz). The field then counts as unedited, so the
+    /// device value it already had must count as seen, or [_syncFromDevice]
+    /// would put that old value back. A failed write leaves the text, still
+    /// marked edited, alone.
+    void written(AresConfigValue v) {
+      if (!mounted) return;
       final f = v.field;
-      try {
-        await client.writeConfig(v);
-      } catch (e) {
-        problems.add('${f.label}: write failed ($e)');
-        continue;
-      }
-      // Show the canonical form of what was sent (e.g. `2.412G` → Hz).
       _setField(f, v.toEditString());
-      if (!readBack || !client.canRead(f)) continue;
-      final due = DateTime.now().add(f.readBackDelay);
-      toConfirm.add((v, due));
-      if (mounted) setState(() => _confirmAt[f] = due);
+      final at = client.deviceConfigAt[f];
+      if (at != null) _appliedAt[f] = at;
     }
 
-    var verified = 0;
-    for (final (v, due) in toConfirm) {
-      final f = v.field;
-      final wait = due.difference(DateTime.now());
-      if (wait > Duration.zero) await Future<void>.delayed(wait);
-      if (!mounted) return;
-      // A newer write to this field supersedes this check; its own run
-      // confirms it.
-      if (!identical(client.lastWritten[f], v)) continue;
+    Future<void> one(AresConfigValue v) async {
+      final label = v.field.label;
+      final AresWriteResult r;
       try {
-        final back = await client.readConfig(f);
-        if (back == v) {
+        r = await client.writeAndConfirm(
+          v,
+          readBack: readBack,
+          onWritten: () => written(v),
+        );
+      } catch (e) {
+        problems.add('$label: write failed ($e)');
+        return;
+      }
+      switch (r.status) {
+        case AresWriteStatus.verified:
           verified++;
-        } else {
+        case AresWriteStatus.differs:
           problems.add(
-            '${f.label}: device reports ${back.toDisplayString()}, '
+            '$label: device reports ${r.readBack!.toDisplayString()}, '
             'wrote ${v.toDisplayString()} (may be clamped)',
           );
-        }
-      } catch (e) {
-        problems.add('${f.label}: read-back failed ($e)');
-      } finally {
-        if (mounted && _confirmAt[f] == due) {
-          setState(() => _confirmAt.remove(f));
-        }
+        case AresWriteStatus.readFailed:
+          problems.add('$label: read-back failed (${r.error})');
+        case AresWriteStatus.written:
+        case AresWriteStatus.superseded:
+          break;
       }
     }
+
+    // Started together: the client sends the writes back to back, then
+    // each field waits out its own delay before its read-back.
+    await Future.wait(values.map(one));
+    if (!mounted) return;
     if (problems.isNotEmpty) {
       _snack(problems.join('\n'));
     } else if (values.length > 1) {
@@ -279,7 +307,7 @@ class _ConfigPanelState extends State<ConfigPanel>
                   style: Theme.of(context).textTheme.titleMedium,
                 ),
                 const Spacer(),
-                if (client.busy || _confirmAt.isNotEmpty)
+                if (client.busy || client.pendingConfirm.isNotEmpty)
                   const SizedBox(
                     width: 16,
                     height: 16,
@@ -351,7 +379,7 @@ class _ConfigPanelState extends State<ConfigPanel>
     final written = client.lastWritten[f];
     final writtenAt = client.lastWrittenAt[f];
 
-    final confirmAt = _confirmAt[f];
+    final confirmAt = client.pendingConfirm[f]?.due;
 
     final helper = <String>[];
     var clamped = false;
@@ -399,9 +427,15 @@ class _ConfigPanelState extends State<ConfigPanel>
           mainAxisSize: MainAxisSize.min,
           children: [
             IconButton(
-              tooltip: 'Read from device',
+              tooltip: confirmAt == null
+                  ? 'Read from device'
+                  : 'Waiting for the device to apply the write',
               icon: const Icon(Icons.download_outlined),
-              onPressed: readable && !busy ? () => _readOne(f) : null,
+              // Before the delay is up the device may still report the old
+              // value, which would replace the written one in the field.
+              onPressed: readable && !busy && confirmAt == null
+                  ? () => _readOne(f)
+                  : null,
             ),
             IconButton(
               tooltip: 'Write to device',

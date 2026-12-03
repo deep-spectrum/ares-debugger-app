@@ -263,6 +263,11 @@ void main() {
       json = minimal();
       (json['start'] as Map)['timeoutMs'] = 100;
       expectSpecError(json, 'spec.start.timeoutMs: unknown key');
+
+      // Without Config Read nothing is read back, so a delay is a mistake.
+      json = minimal()..remove('configRead');
+      firstField(json)['readBackDelayMs'] = 1000;
+      expectSpecError(json, 'spec.config[0].readBackDelayMs: needs configRead');
     });
 
     test('commands must be integer types', () {

@@ -345,6 +345,12 @@ class AresSpec {
       'readBackDelayMs',
       'notes',
     });
+    if (configRead == null) {
+      f.forbid(
+        'readBackDelayMs',
+        'needs configRead (without it no field is read back)',
+      );
+    }
     final readBackDelay =
         f.optionalMillis('readBackDelayMs', min: 0) ??
         configRead?.readBackDelay ??

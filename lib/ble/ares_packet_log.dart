@@ -40,11 +40,16 @@ class AresPacket {
     return data.length > max ? '${_hex(data.take(max))} …' : hex;
   }
 
-  /// One line of a copied log: nothing truncated.
+  /// One line of a copied log: nothing truncated. Line breaks in the note
+  /// (a multi-line Description, say) are escaped so each packet stays on
+  /// one line; backslashes first, so `\n` in the text stays distinguishable.
   String toLogLine() => [
     '$time $arrow $characteristic (${data.length} B)',
     hex,
-    ?note,
+    ?note
+        ?.replaceAll(r'\', r'\\')
+        .replaceAll('\r', r'\r')
+        .replaceAll('\n', r'\n'),
   ].join(' | ');
 
   static String _hex(Iterable<int> bytes) =>
