@@ -18,6 +18,15 @@ const String aresSpecAsset = 'assets/ares_spec.json';
 /// Vol 3 Part F §3.2.9; Android rejects longer writes).
 const int maxAttributeBytes = 512;
 
+/// How long after a write the app waits before reading the field back, when
+/// the spec doesn't say. The device applies settings asynchronously (down
+/// through the driver), so an immediate read would see the old value.
+const Duration defaultReadBackDelay = Duration(milliseconds: 5000);
+
+/// How long a Config Read waits for its indication, when the spec doesn't
+/// say.
+const Duration defaultConfigReadTimeout = Duration(milliseconds: 3000);
+
 Future<AresSpec> loadBundledAresSpec() async =>
     AresSpec.parse(await rootBundle.loadString(aresSpecAsset));
 
@@ -92,6 +101,7 @@ class AresFieldSpec {
     this.max,
     this.maxBytes = maxAttributeBytes,
     this.nulTerminated = true,
+    this.readBackDelay = defaultReadBackDelay,
     this.notes,
   });
 
@@ -125,6 +135,11 @@ class AresFieldSpec {
   /// Strings: a NUL follows the text on write, and on read the value ends at
   /// the first NUL (possibly several indications later).
   final bool nulTerminated;
+
+  /// Wait between writing this field and reading it back to confirm: the
+  /// field's own `readBackDelayMs`, else `configRead.readBackDelayMs`, else
+  /// [defaultReadBackDelay].
+  final Duration readBackDelay;
   final String? notes;
 
   /// Longest text (in UTF-8 bytes) one write can carry.
@@ -155,6 +170,24 @@ class AresCommandSpec {
   final Endian byteOrder;
 }
 
+/// Config Read: the command plus the timing of the read-back it drives.
+class AresConfigReadSpec extends AresCommandSpec {
+  const AresConfigReadSpec({
+    required super.uuid,
+    required super.type,
+    required super.byteOrder,
+    this.readBackDelay = defaultReadBackDelay,
+    this.timeout = defaultConfigReadTimeout,
+  });
+
+  /// Default wait between a write and its confirming read (fields can
+  /// override it).
+  final Duration readBackDelay;
+
+  /// How long a read waits for the device's indication.
+  final Duration timeout;
+}
+
 class AresSpec {
   const AresSpec({
     required this.byteOrder,
@@ -172,7 +205,7 @@ class AresSpec {
   final List<AresFieldSpec> config;
 
   /// Absent → fields can't be read back.
-  final AresCommandSpec? configRead;
+  final AresConfigReadSpec? configRead;
 
   /// Absent → sessions can't be started.
   final AresCommandSpec? start;
@@ -226,25 +259,48 @@ class AresSpec {
       ),
     };
 
-    AresCommandSpec? command(String key) {
-      final c = r.optionalObject(key);
-      if (c == null) return null;
-      c.allowKeys(const {'uuid', 'type', 'notes'});
+    AresValueType integerType(_Reader c) {
       final type = c.valueType('type');
       if (!type.isInteger) {
         throw FormatException(
           '${c.path}.type: must be an integer type, not ${type.name}',
         );
       }
-      return AresCommandSpec(
-        uuid: c.uuid('uuid'),
-        type: type,
+      return type;
+    }
+
+    AresConfigReadSpec? configRead;
+    final cr = r.optionalObject('configRead');
+    if (cr != null) {
+      cr.allowKeys(const {
+        'uuid',
+        'type',
+        'readBackDelayMs',
+        'timeoutMs',
+        'notes',
+      });
+      configRead = AresConfigReadSpec(
+        uuid: cr.uuid('uuid'),
+        type: integerType(cr),
         byteOrder: byteOrder,
+        readBackDelay:
+            cr.optionalMillis('readBackDelayMs', min: 0) ??
+            defaultReadBackDelay,
+        timeout: cr.optionalMillis('timeoutMs', min: 1) ??
+            defaultConfigReadTimeout,
       );
     }
 
-    final configRead = command('configRead');
-    final start = command('start');
+    AresCommandSpec? start;
+    final st = r.optionalObject('start');
+    if (st != null) {
+      st.allowKeys(const {'uuid', 'type', 'notes'});
+      start = AresCommandSpec(
+        uuid: st.uuid('uuid'),
+        type: integerType(st),
+        byteOrder: byteOrder,
+      );
+    }
     final neighbor = r.optionalObject('neighborUpdate')
       ?..allowKeys(const {'uuid', 'notes'});
 
@@ -272,7 +328,7 @@ class AresSpec {
   static AresFieldSpec _field(
     _Reader f,
     Endian byteOrder,
-    AresCommandSpec? configRead,
+    AresConfigReadSpec? configRead,
   ) {
     f.allowKeys(const {
       'key',
@@ -286,8 +342,13 @@ class AresSpec {
       'max',
       'maxBytes',
       'nulTerminated',
+      'readBackDelayMs',
       'notes',
     });
+    final readBackDelay =
+        f.optionalMillis('readBackDelayMs', min: 0) ??
+        configRead?.readBackDelay ??
+        defaultReadBackDelay;
     final key = f.string('key');
     if (!RegExp(r'^[A-Za-z][A-Za-z0-9_]*$').hasMatch(key)) {
       throw FormatException(
@@ -325,6 +386,7 @@ class AresSpec {
         unit: f.string('unit', fallback: ''),
         maxBytes: maxBytes,
         nulTerminated: nul,
+        readBackDelay: readBackDelay,
         notes: f.optionalString('notes'),
       );
     }
@@ -348,6 +410,7 @@ class AresSpec {
       siPrefixes: f.boolean('siPrefixes', fallback: false),
       min: min,
       max: max,
+      readBackDelay: readBackDelay,
       notes: f.optionalString('notes'),
     );
   }
@@ -422,6 +485,14 @@ class _Reader {
   int integer(String key) => optionalInteger(key) ?? _fail(key, 'is required');
 
   num? optionalNumber(String key) => _get<num>(key, 'a number');
+
+  /// A duration given in whole milliseconds, at least [min].
+  Duration? optionalMillis(String key, {required int min}) {
+    final ms = optionalInteger(key);
+    if (ms == null) return null;
+    if (ms < min) _fail(key, 'must be at least $min ms, got $ms');
+    return Duration(milliseconds: ms);
+  }
 
   String uuid(String key) {
     final s = string(key).toLowerCase();

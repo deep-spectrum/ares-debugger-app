@@ -10,7 +10,7 @@ String uuid(String s) => 'f2765f$s-d570-48cf-a6b7-985ff6af492c';
 /// Smallest valid spec; each error test breaks one thing in a fresh copy.
 Map<String, dynamic> minimal() => {
   'service': uuid('1d'),
-  'configRead': {'uuid': uuid('23'), 'type': 'uint32'},
+  'configRead': <String, dynamic>{'uuid': uuid('23'), 'type': 'uint32'},
   'config': <Map<String, dynamic>>[
     {
       'key': 'bandwidth',
@@ -20,8 +20,8 @@ Map<String, dynamic> minimal() => {
       'type': 'float64',
     },
   ],
-  'start': {'uuid': uuid('25'), 'type': 'uint32'},
-  'neighborUpdate': {'uuid': uuid('26')},
+  'start': <String, dynamic>{'uuid': uuid('25'), 'type': 'uint32'},
+  'neighborUpdate': <String, dynamic>{'uuid': uuid('26')},
 };
 
 Map<String, dynamic> firstField(Map<String, dynamic> spec) =>
@@ -67,6 +67,28 @@ void main() {
       expect(f.siPrefixes, isFalse);
       expect(f.min, isNull);
       expect(f.byteOrder, Endian.little);
+      expect(spec.configRead!.readBackDelay, const Duration(seconds: 5));
+      expect(spec.configRead!.timeout, const Duration(seconds: 3));
+      expect(f.readBackDelay, const Duration(seconds: 5));
+    });
+
+    test('read-back delay: field overrides configRead', () {
+      final json = minimal();
+      (json['configRead'] as Map)
+        ..['readBackDelayMs'] = 2000
+        ..['timeoutMs'] = 8000;
+      (json['config'] as List).add({
+        'key': 'description',
+        'label': 'Description',
+        'readId': 4,
+        'uuid': uuid('22'),
+        'type': 'string',
+        'readBackDelayMs': 0,
+      });
+      final spec = AresSpec.parse(jsonEncode(json));
+      expect(spec.configRead!.timeout, const Duration(seconds: 8));
+      expect(spec.field('bandwidth')!.readBackDelay, const Duration(seconds: 2));
+      expect(spec.field('description')!.readBackDelay, Duration.zero);
     });
 
     test('string defaults and write limits', () {
@@ -216,6 +238,31 @@ void main() {
         ..['min'] = 10
         ..['max'] = 5;
       expectSpecError(json, 'min 10 is greater than max 5');
+    });
+
+    test('timings are whole, non-negative milliseconds', () {
+      var json = minimal();
+      (json['configRead'] as Map)['readBackDelayMs'] = -1;
+      expectSpecError(
+        json,
+        'spec.configRead.readBackDelayMs: must be at least 0 ms',
+      );
+
+      json = minimal();
+      (json['configRead'] as Map)['timeoutMs'] = 0;
+      expectSpecError(json, 'spec.configRead.timeoutMs: must be at least 1 ms');
+
+      json = minimal();
+      firstField(json)['readBackDelayMs'] = 2.5;
+      expectSpecError(
+        json,
+        'spec.config[0].readBackDelayMs: must be a whole number',
+      );
+
+      // Timing belongs to Config Read, not Start.
+      json = minimal();
+      (json['start'] as Map)['timeoutMs'] = 100;
+      expectSpecError(json, 'spec.start.timeoutMs: unknown key');
     });
 
     test('commands must be integer types', () {

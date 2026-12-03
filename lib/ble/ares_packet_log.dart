@@ -27,14 +27,28 @@ class AresPacket {
   /// failed). Raw bytes are always kept regardless.
   final String? note;
 
+  /// Local time of day, `HH:MM:SS.mmm`.
+  String get time => timestamp.toIso8601String().substring(11, 23);
+
+  String get arrow => direction == PacketDirection.tx ? '→' : '←';
+
+  /// Every byte, space-separated hex.
+  String get hex => _hex(data);
+
   String get hexPreview {
     const max = 24;
-    final shown = data
-        .take(max)
-        .map((b) => b.toRadixString(16).padLeft(2, '0'))
-        .join(' ');
-    return data.length > max ? '$shown …' : shown;
+    return data.length > max ? '${_hex(data.take(max))} …' : hex;
   }
+
+  /// One line of a copied log: nothing truncated.
+  String toLogLine() => [
+    '$time $arrow $characteristic (${data.length} B)',
+    hex,
+    ?note,
+  ].join(' | ');
+
+  static String _hex(Iterable<int> bytes) =>
+      bytes.map((b) => b.toRadixString(16).padLeft(2, '0')).join(' ');
 }
 
 /// Newest-last log of everything sent to / received from one device, so the
@@ -55,6 +69,9 @@ class AresPacketLog extends ChangeNotifier {
     packets.clear();
     notifyListeners();
   }
+
+  /// The whole log as text, oldest first, for copying off the phone.
+  String toText() => packets.map((p) => p.toLogLine()).join('\n');
 
   void _add(
     PacketDirection direction,

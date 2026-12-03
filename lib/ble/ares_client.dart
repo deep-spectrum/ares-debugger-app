@@ -23,18 +23,10 @@ import 'ares_spec.dart';
 /// All BLE operations go through one FIFO queue ([busy] is true while any is
 /// in flight), so a Config Read never has more than one answer outstanding.
 class AresClient extends ChangeNotifier {
-  AresClient(
-    this.device,
-    this.spec, {
-    this.configReadTimeout = const Duration(seconds: 3),
-  });
+  AresClient(this.device, this.spec);
 
   final BluetoothDevice device;
   final AresSpec spec;
-
-  /// How long to wait for the answering indication(s) after writing a
-  /// Config Read request.
-  final Duration configReadTimeout;
 
   /// Every packet in either direction.
   final AresPacketLog log = AresPacketLog();
@@ -312,18 +304,19 @@ class AresClient extends ChangeNotifier {
               : 'Config Read is not available on this firmware',
         );
       }
+      final configRead = spec.configRead!;
       _assembler.reset(field);
       final pending = _PendingRead(field);
       _pendingRead = pending;
       try {
-        final req = encodeConfigReadRequest(spec.configRead!, field);
+        final req = encodeConfigReadRequest(configRead, field);
         log.tx('Config Read', req, note: 'request ${field.label}');
-        await _char(spec.configRead!.uuid)!.write(req);
+        await _char(configRead.uuid)!.write(req);
         return await pending.completer.future.timeout(
-          configReadTimeout,
+          configRead.timeout,
           onTimeout: () => throw TimeoutException(
             'no ${field.label} indication within '
-            '${configReadTimeout.inMilliseconds} ms',
+            '${configRead.timeout.inMilliseconds} ms',
           ),
         );
       } finally {
@@ -410,19 +403,44 @@ class AresClient extends ChangeNotifier {
         );
         return;
       }
+      final now = DateTime.now();
       deviceConfig[field] = value;
-      deviceConfigAt[field] = DateTime.now();
-      log.rx(name, data, note: '$name = ${value.toDisplayString()}');
+      deviceConfigAt[field] = now;
       final p = _pendingRead;
-      if (p != null && p.field == field && !p.completer.isCompleted) {
-        p.completer.complete(value);
-      }
+      final duringRead =
+          p != null && p.field == field && !p.completer.isCompleted;
+      log.rx(
+        name,
+        data,
+        note:
+            '$name = ${value.toDisplayString()} · '
+            '${_indicationContext(field, duringRead, now)}',
+      );
+      if (duringRead) p.completer.complete(value);
     } on FormatException catch (e) {
       log.rx(name, data, note: 'undecodable: ${e.message}');
       lastError = e.message;
       if (_pendingRead?.field == field) _failPendingRead(e);
     }
     notifyListeners();
+  }
+
+  /// For the log: whether an indication arrived while a Config Read for the
+  /// field was outstanding (so it is probably the answer) or unasked, and how
+  /// soon after the field's last write. Tells a device-side echo, such as a
+  /// clamped value, apart from a read reply, and times the round trip.
+  String _indicationContext(
+    AresFieldSpec field,
+    bool duringRead,
+    DateTime now,
+  ) {
+    final parts = [duringRead ? 'while Config Read pending' : 'unasked'];
+    final writtenAt = lastWrittenAt[field];
+    if (writtenAt != null) {
+      final ms = now.difference(writtenAt).inMilliseconds;
+      if (ms < 60000) parts.add('$ms ms after write');
+    }
+    return parts.join(', ');
   }
 
   void _onNeighborUpdate(Uint8List data) {

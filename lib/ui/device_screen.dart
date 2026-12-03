@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_blue_plus/flutter_blue_plus.dart';
 
 import '../ble/ares_client.dart';
@@ -145,6 +146,11 @@ class _LogTab extends StatelessWidget {
                 ),
                 const Spacer(),
                 TextButton.icon(
+                  onPressed: log.packets.isEmpty ? null : () => _copy(context),
+                  icon: const Icon(Icons.copy),
+                  label: const Text('Copy'),
+                ),
+                TextButton.icon(
                   onPressed: log.packets.isEmpty ? null : log.clear,
                   icon: const Icon(Icons.delete_outline),
                   label: const Text('Clear'),
@@ -156,6 +162,16 @@ class _LogTab extends StatelessWidget {
         ],
       ),
     );
+  }
+
+  /// Copies the full log (untruncated hex) so it can be pasted elsewhere.
+  Future<void> _copy(BuildContext context) async {
+    final messenger = ScaffoldMessenger.of(context);
+    final count = log.packets.length;
+    await Clipboard.setData(ClipboardData(text: log.toText()));
+    messenger
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(content: Text('Copied $count packets')));
   }
 }
 
@@ -174,12 +190,10 @@ class _PacketList extends StatelessWidget {
       itemCount: packets.length,
       itemBuilder: (context, i) {
         final p = packets[packets.length - 1 - i];
-        final ts = p.timestamp.toIso8601String().substring(11, 23);
-        final arrow = p.direction == PacketDirection.tx ? '→' : '←';
         return ListTile(
           dense: true,
-          leading: Text(ts, style: const TextStyle(fontSize: 11)),
-          title: Text('$arrow ${p.characteristic} · ${p.data.length} B'),
+          leading: Text(p.time, style: const TextStyle(fontSize: 11)),
+          title: Text('${p.arrow} ${p.characteristic} · ${p.data.length} B'),
           subtitle: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [

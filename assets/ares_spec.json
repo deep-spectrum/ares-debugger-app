@@ -5,7 +5,9 @@
   "configRead": {
     "uuid": "f2765f23-d570-48cf-a6b7-985ff6af492c",
     "type": "uint16",
-    "notes": "Write a field's readId here; the device indicates that field's value on the field's own characteristic."
+    "readBackDelayMs": 5000,
+    "timeoutMs": 3000,
+    "notes": "Write a field's readId here; the device indicates that field's value on the field's own characteristic. A write propagates down through the driver asynchronously, so the app waits readBackDelayMs (fields can override it) before reading back to confirm, then waits up to timeoutMs for the indication."
   },
   "config": [
     {

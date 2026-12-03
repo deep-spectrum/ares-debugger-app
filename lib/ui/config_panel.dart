@@ -25,6 +25,14 @@ class _ConfigPanelState extends State<ConfigPanel>
   /// write); if the field differs, the user has edited it.
   final Map<AresFieldSpec, String> _synced = {};
 
+  /// Follow each write with a Config Read. Off, a write goes out alone, so
+  /// whatever the device indicates afterwards (e.g. a clamped value) shows
+  /// in the log as unasked.
+  bool _readBack = true;
+
+  /// Fields written and waiting to be read back, with when that read is due.
+  final Map<AresFieldSpec, DateTime> _confirmAt = {};
+
   AresClient get client => widget.client;
   List<AresFieldSpec> get fields => client.spec.config;
 
@@ -128,11 +136,17 @@ class _ConfigPanelState extends State<ConfigPanel>
     await _writeAndVerify(values);
   }
 
-  /// Writes each value, then (where the field can be read back) reads it and
-  /// reports any that the device reports differently.
+  /// Writes each value, then (if [_readBack] is on and the field can be read
+  /// back) waits the field's [AresFieldSpec.readBackDelay] and reads it.
+  ///
+  /// The wait is because the device applies a setting asynchronously, down
+  /// through the driver, so reading straight away would see the old value.
+  /// A different value is reported as a warning, not an error: the device
+  /// may have clamped it to its bounds.
   Future<void> _writeAndVerify(List<AresConfigValue> values) async {
+    final readBack = _readBack;
     final problems = <String>[];
-    var verified = 0;
+    final toConfirm = <(AresConfigValue, DateTime)>[];
     for (final v in values) {
       final f = v.field;
       try {
@@ -143,22 +157,46 @@ class _ConfigPanelState extends State<ConfigPanel>
       }
       // Show the canonical form of what was sent (e.g. `2.412G` → Hz).
       _setField(f, v.toEditString());
-      if (!client.canRead(f)) continue;
+      if (!readBack || !client.canRead(f)) continue;
+      final due = DateTime.now().add(f.readBackDelay);
+      toConfirm.add((v, due));
+      if (mounted) setState(() => _confirmAt[f] = due);
+    }
+
+    var verified = 0;
+    for (final (v, due) in toConfirm) {
+      final f = v.field;
+      final wait = due.difference(DateTime.now());
+      if (wait > Duration.zero) await Future<void>.delayed(wait);
+      if (!mounted) return;
+      // A newer write to this field supersedes this check; its own run
+      // confirms it.
+      if (!identical(client.lastWritten[f], v)) continue;
       try {
         final back = await client.readConfig(f);
         if (back == v) {
           verified++;
         } else {
-          problems.add('${f.label}: device reports ${back.toDisplayString()}');
+          problems.add(
+            '${f.label}: device reports ${back.toDisplayString()}, '
+            'wrote ${v.toDisplayString()} (may be clamped)',
+          );
         }
       } catch (e) {
         problems.add('${f.label}: read-back failed ($e)');
+      } finally {
+        if (mounted && _confirmAt[f] == due) {
+          setState(() => _confirmAt.remove(f));
+        }
       }
     }
     if (problems.isNotEmpty) {
       _snack(problems.join('\n'));
     } else if (values.length > 1) {
-      _snack('Wrote ${values.length} values, $verified verified');
+      _snack(
+        'Wrote ${values.length} values'
+        '${readBack ? ', $verified verified' : ''}',
+      );
     }
   }
 
@@ -241,7 +279,7 @@ class _ConfigPanelState extends State<ConfigPanel>
                   style: Theme.of(context).textTheme.titleMedium,
                 ),
                 const Spacer(),
-                if (client.busy)
+                if (client.busy || _confirmAt.isNotEmpty)
                   const SizedBox(
                     width: 16,
                     height: 16,
@@ -269,7 +307,21 @@ class _ConfigPanelState extends State<ConfigPanel>
                 ),
               ],
             ),
-            const SizedBox(height: 16),
+            SwitchListTile(
+              dense: true,
+              contentPadding: EdgeInsets.zero,
+              title: const Text('Read back after write'),
+              subtitle: Text(
+                _readBack
+                    ? '${_readBackWait()} for the device to apply it, then '
+                          'reads it'
+                    : 'Write only: any reply in the Log came from the device '
+                          'unasked',
+              ),
+              value: _readBack,
+              onChanged: (v) => setState(() => _readBack = v),
+            ),
+            const SizedBox(height: 8),
             for (final f in fields)
               Padding(
                 padding: const EdgeInsets.only(bottom: 14),
@@ -281,6 +333,15 @@ class _ConfigPanelState extends State<ConfigPanel>
     );
   }
 
+  /// "Waits 5 s", or a per-field note when the spec gives fields different
+  /// delays.
+  String _readBackWait() {
+    final delays = {for (final f in fields) f.readBackDelay};
+    if (delays.length != 1) return "Waits each field's read-back delay";
+    final s = delays.single.inMilliseconds / 1000;
+    return 'Waits ${s == s.roundToDouble() ? s.toInt() : s} s';
+  }
+
   Widget _configField(BuildContext context, AresFieldSpec f) {
     final writable = client.canWrite(f);
     final readable = client.canRead(f);
@@ -290,22 +351,29 @@ class _ConfigPanelState extends State<ConfigPanel>
     final written = client.lastWritten[f];
     final writtenAt = client.lastWrittenAt[f];
 
+    final confirmAt = _confirmAt[f];
+
     final helper = <String>[];
-    String? mismatch;
+    var clamped = false;
     if (device == null) {
       helper.add(readable ? 'Not read yet' : "Can't be read back");
     } else {
       helper.add('Device: ${device.toDisplayString()} at ${_hms(deviceAt!)}');
-      if (written != null &&
-          writtenAt != null &&
-          !deviceAt.isBefore(writtenAt)) {
-        if (device == written) {
-          helper.add('verified');
-        } else {
-          mismatch =
-              'Device reports ${device.toDisplayString()}, '
-              'not the written ${written.toDisplayString()}';
-        }
+    }
+    if (written != null && writtenAt != null) {
+      final wrote = 'wrote ${written.toDisplayString()} at ${_hms(writtenAt)}';
+      final replied = deviceAt != null && !deviceAt.isBefore(writtenAt);
+      if (confirmAt != null) {
+        // Anything heard before the read-back is due may predate the device
+        // applying the write, so don't judge it yet.
+        helper.add('$wrote, reading back at ${_hms(confirmAt)}');
+      } else if (!replied) {
+        helper.add('$wrote, no reply since');
+      } else if (device == written) {
+        helper.add('verified');
+      } else {
+        clamped = true;
+        helper.add('⚠ $wrote, device may have clamped it');
       }
     }
     if (!writable) helper.add('not writable');
@@ -325,8 +393,7 @@ class _ConfigPanelState extends State<ConfigPanel>
         hintText: _hint(f),
         helperText: helper.join(' · '),
         helperMaxLines: 3,
-        errorText: mismatch,
-        errorMaxLines: 3,
+        helperStyle: clamped ? TextStyle(color: Colors.orange.shade800) : null,
         border: const OutlineInputBorder(),
         suffixIcon: Row(
           mainAxisSize: MainAxisSize.min,

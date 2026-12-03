@@ -9,7 +9,7 @@ The flow:
 2. **Enumerate** the configuration settings (five today, defined in the
    [spec file](#spec-file)). They're read automatically on connect.
 3. **Write** any of them, individually or all at once. Each write is read back
-   and checked.
+   after a delay (5 s by default) and checked.
 4. **Start a session**: request a measurement session, then follow it through
    to live and ended (see [Session control plane](#session-control-plane)).
 
@@ -49,7 +49,21 @@ sheet's Attribute Value column don't match that column after Bandwidth.
 The app subscribes to all five on connect and treats *any* indication on them
 as the device's current value, whether it answers a read or arrives unasked.
 Reads are serialised, so only one is outstanding at a time, and time out after
-3 s.
+`configRead.timeoutMs` (3 s).
+
+### Write, then confirm
+
+A write isn't applied when the BLE write completes. The value propagates
+asynchronously from the BLE peripheral through the LoRa/BLE driver and Python
+to the SM driver. So the app waits **`readBackDelayMs`** (5 s by default; set
+in `configRead`, overridable per field) before reading the field back to
+confirm it. Anything heard from the device before then isn't judged.
+
+The SM driver checks Center Frequency, Bandwidth and Reference Level against
+its bounds and clamps an out-of-range value, sending the clamped value back
+up the chain. The app doesn't model clamping yet. It expects the read-back
+to equal what was written, and when it differs it shows a warning that the
+device may have clamped the value, not an error.
 
 **Firmware requirement:** the five config characteristics must declare the
 **Indicate** property, not just Write. Android and iOS both refuse to enable
@@ -89,7 +103,7 @@ Top level:
 | `service`        | yes      | Service UUID (full 128-bit form) |
 | `byteOrder`      | no       | `little` (default) or `big`; applies to every multi-byte value |
 | `config`         | yes      | List of fields, in display order |
-| `configRead`     | no       | `{uuid, type}`: where a field's `readId` is written to request it. Omit it and no field can be read back |
+| `configRead`     | no       | `{uuid, type, readBackDelayMs, timeoutMs}`: where a field's `readId` is written to request it. `readBackDelayMs` (default 5000) is the wait between a write and its confirming read; `timeoutMs` (default 3000) is how long a read waits for the indication. Omit `configRead` and no field can be read back |
 | `start`          | no       | `{uuid, type}`: the session Start command (seconds from now). Omit it and sessions can't be started |
 | `neighborUpdate` | no       | `{uuid}`: Neighbor Update notifications (fixed format, decoded in code) |
 | `notes`          | no       | Free text, ignored. Allowed on every object |
@@ -108,6 +122,7 @@ Each entry in `config`:
 | `min`, `max`    | no       | Numbers only: inclusive bounds checked before writing |
 | `maxBytes`      | no       | Strings only: firmware buffer size, terminator included (default 512). Writes are further capped at 512 bytes |
 | `nulTerminated` | no       | Strings only (default `true`): append a NUL on write, and on read collect indications until the NUL |
+| `readBackDelayMs` | no     | Overrides `configRead.readBackDelayMs` for this field, e.g. `0` for a setting the peripheral stores itself |
 
 Integer types are range-checked from their width (uint64 tops out at 2⁶³−1,
 Dart's int limit). The Session tab uses the field keyed `duration` (seconds),
@@ -150,13 +165,19 @@ missing or misdeclared characteristics.
 
 - **Configure** tab: one field per spec entry, filled in from the device on
   connect. Edit a field and tap ↑ to write it, or **Write all**. Each write is
-  read back and a mismatch is flagged on the field. Fields with `siPrefixes`
-  accept `2.412G`, `20M`, `915.5 MHz`, `2412000000` or `1e9`.
+  read back after its delay (the field shows when), and a different value is
+  flagged as possibly clamped. Turn off **Read back after write** to send
+  writes alone, so anything the device indicates afterwards
+  (such as a clamped value) shows up in the log on its own. Fields with
+  `siPrefixes` accept `2.412G`, `20M`, `915.5 MHz`, `2412000000` or `1e9`.
 - **Session** tab: neighbor readiness (check it before starting), then the
   session card with its state, timeline and **Start session**.
 - **Log** tab: every packet in both directions, with a hex preview and, where
   the app could decode it, a summary such as `Bandwidth = 20 MHz` or
-  `Description partial, 244 B so far`.
+  `Description partial, 244 B so far`. Config indications also say whether a
+  Config Read was pending (`while Config Read pending` / `unasked`) and how
+  long after the field's last write they arrived. **Copy** puts the whole log,
+  with full hex, on the clipboard.
 
 ## Code layout
 
