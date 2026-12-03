@@ -286,8 +286,8 @@ class AresSpec {
         readBackDelay:
             cr.optionalMillis('readBackDelayMs', min: 0) ??
             defaultReadBackDelay,
-        timeout: cr.optionalMillis('timeoutMs', min: 1) ??
-            defaultConfigReadTimeout,
+        timeout:
+            cr.optionalMillis('timeoutMs', min: 1) ?? defaultConfigReadTimeout,
       );
     }
 

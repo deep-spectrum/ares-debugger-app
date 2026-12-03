@@ -87,7 +87,10 @@ void main() {
       });
       final spec = AresSpec.parse(jsonEncode(json));
       expect(spec.configRead!.timeout, const Duration(seconds: 8));
-      expect(spec.field('bandwidth')!.readBackDelay, const Duration(seconds: 2));
+      expect(
+        spec.field('bandwidth')!.readBackDelay,
+        const Duration(seconds: 2),
+      );
       expect(spec.field('description')!.readBackDelay, Duration.zero);
     });
 

@@ -131,8 +131,9 @@ class _ConfigPanelState extends State<ConfigPanel>
     }
     if (failures.isNotEmpty) {
       _snack(
-        [for (final e in failures.entries) '${e.key.label}: ${e.value}']
-            .join('\n'),
+        [
+          for (final e in failures.entries) '${e.key.label}: ${e.value}',
+        ].join('\n'),
       );
     }
   }

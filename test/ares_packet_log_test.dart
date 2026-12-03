@@ -32,7 +32,11 @@ void main() {
 
   test('a multi-line note stays on one line', () {
     final log = AresPacketLog()
-      ..tx('Description', Uint8List.fromList([0x61]), note: 'line one\nline two');
+      ..tx(
+        'Description',
+        Uint8List.fromList([0x61]),
+        note: 'line one\nline two',
+      );
     expect(log.toText(), endsWith(r'| line one\nline two'));
     expect(log.toText().split('\n'), hasLength(1));
   });
